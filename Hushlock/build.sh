@@ -3,6 +3,7 @@
 #
 #   ./build.sh            build into ./build/Hushlock.app
 #   ./build.sh install    build and copy to ~/Applications
+#   ./release.sh          signed, notarized, universal build for a GitHub release
 #
 # Signing: Input Monitoring grants are tied to the code signature. With an ad-hoc
 # signature every rebuild looks like a new app and must be re-granted. Set
@@ -17,14 +18,24 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"   # regenerate with Resources/make-icon.swift
 
-swiftc -O -swift-version 5 ${=SWIFTC_FLAGS:-} \
-  -target arm64-apple-macos14.0 \
-  -framework AppKit -framework CoreAudio -framework IOKit -framework Carbon -framework ServiceManagement \
-  Sources/*.swift -o "$APP/Contents/MacOS/Hushlock"
+# ARCHS="arm64 x86_64" builds a universal binary (release.sh does this). Default: arm64.
+ARCHS=(${=ARCHS:-arm64})
+SLICES=()
+for arch in $ARCHS; do
+  swiftc -O -swift-version 5 ${=SWIFTC_FLAGS:-} \
+    -target $arch-apple-macos14.0 \
+    -framework AppKit -framework CoreAudio -framework IOKit -framework Carbon -framework ServiceManagement \
+    Sources/*.swift -o "build/Hushlock-$arch"
+  SLICES+=("build/Hushlock-$arch")
+done
+lipo -create $SLICES -output "$APP/Contents/MacOS/Hushlock"
+rm -f $SLICES
 
 IDENTITY="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/{print $2; exit}')}"
 if [[ -n "$IDENTITY" ]]; then
-  codesign --force --options runtime --sign "$IDENTITY" "$APP"
+  # Notarization needs a secure timestamp; local development builds skip the network call.
+  TIMESTAMP=(); [[ "$IDENTITY" == "Developer ID Application"* ]] && TIMESTAMP=(--timestamp)
+  codesign --force --options runtime $TIMESTAMP --sign "$IDENTITY" "$APP"
   echo "Signed with: $IDENTITY"
 else
   codesign --force --sign - "$APP"

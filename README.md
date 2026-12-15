@@ -14,19 +14,18 @@ keyboard firmware.
 
 ## Requirements
 
-* macOS 14 or later, Apple Silicon. Tested on macOS 27.2.
-* Xcode Command Line Tools to build (`xcode-select --install`).
+* macOS 14 or later, on Apple Silicon or Intel. Tested on macOS 27.2 (Apple Silicon).
 * A keyboard. For the light, the keyboard must have a Caps Lock LED that the computer
   controls. See [Keyboard compatibility](#keyboard-compatibility).
 
-## Build and run
+## Install
 
-```bash
-git clone https://github.com/favict/hushlock.git
-cd hushlock
-Hushlock/build.sh install
-open ~/Applications/Hushlock.app
-```
+1. Download `Hushlock-<version>.zip` from the
+   [latest release](https://github.com/favict/hushlock/releases/latest).
+2. Unzip it and move `Hushlock.app` to Applications.
+3. Open it. The app is signed and notarized by Apple, so it opens without a warning.
+
+Then set it up:
 
 1. Click the microphone icon in the menu bar.
 2. Open **Keyboards** and select your keyboard, or **All keyboards**.
@@ -35,7 +34,20 @@ open ~/Applications/Hushlock.app
    light does not. (If the keyboard already has other custom key mappings, macOS can
    also require it for the remap. The menu shows when the remap is not applied.)
 
-`build.sh` signs with your first *Apple Development* identity if you have one (set
+## Build from source
+
+You need the Xcode Command Line Tools (`xcode-select --install`).
+
+```bash
+git clone https://github.com/favict/hushlock.git
+cd hushlock
+Hushlock/build.sh install
+open ~/Applications/Hushlock.app
+```
+
+Then set it up as described in [Install](#install).
+
+`build.sh` builds for Apple Silicon. On an Intel Mac, run it with `ARCHS=x86_64`. It signs with your first *Apple Development* identity if you have one (set
 `CODESIGN_IDENTITY` to choose another). Without one it signs ad hoc. macOS then
 treats each rebuild as a new app, so you must allow Input Monitoring again after
 each rebuild.
@@ -147,7 +159,6 @@ key press mutes again.
 * **All keyboards** also includes virtual keyboards and devices that type like a
   keyboard, such as security keys.
 * Inputs without a mute control or gain cannot be muted (see above).
-* Apple Silicon only, because `build.sh` builds for arm64.
 
 ## Troubleshooting
 
@@ -172,6 +183,29 @@ log stream --predicate 'subsystem == "io.github.favict.Hushlock"' --level info
 * `Hushlock/build.sh` builds with `swiftc`. There is no Xcode project.
 * `Hushlock/Resources/make-icon.swift` draws the app icon.
 * Logs use the subsystem `io.github.favict.Hushlock` (see Troubleshooting).
+
+### Releasing
+
+`Hushlock/release.sh` builds a universal app (arm64 and x86_64), signs it with a
+Developer ID, has Apple notarize it, and creates a draft GitHub release with the zip.
+Publish the draft on GitHub after checking it. The version comes from
+`CFBundleShortVersionString` in `Hushlock/Resources/Info.plist`.
+
+One-time setup (needs an Apple Developer Program membership):
+
+1. Create a **Developer ID Application** certificate. In Xcode, open Settings →
+   Accounts, select your team, click **Manage Certificates**, then **+** →
+   **Developer ID Application**. Only the account holder can create it.
+2. Create an app-specific password at [account.apple.com](https://account.apple.com)
+   (Sign-In and Security → App-Specific Passwords).
+3. Save the notary credentials in your keychain. The command asks for the
+   app-specific password:
+
+   ```bash
+   xcrun notarytool store-credentials hushlock-notary --apple-id YOUR_APPLE_ID --team-id YOUR_TEAM_ID
+   ```
+
+To release, commit and push, then run `Hushlock/release.sh`.
 
 ## License
 

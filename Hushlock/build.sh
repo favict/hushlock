@@ -55,6 +55,10 @@ if [[ "${1:-}" == "install" ]]; then
     exit 1
   fi
   rm -rf "$DEST.old"
+  # Remove the build copy so Launchpad and Spotlight show only the installed app.
+  LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+  [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -u "$APP" 2>/dev/null || true
+  rm -rf "$APP"
   echo "Installed to $DEST. Start it with: open $DEST"
 else
   echo "Built $APP"

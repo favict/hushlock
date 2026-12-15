@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.favict.Hushlock</string>
+	<key>CFBundleName</key>
+	<string>Hushlock</string>
+	<key>CFBundleDisplayName</key>
+	<string>Hushlock</string>
+	<key>CFBundleExecutable</key>
+	<string>Hushlock</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Hushlock never records or reads audio. It only switches your input devices' mute on and off, and can optionally set their input gain to zero.</string>
+</dict>
+</plist>

@@ -1,0 +1,8 @@
+# Build output
+Hushlock/build/
+
+# Local files
+.claude/
+.DS_Store
+review/
+probes/

@@ -89,6 +89,10 @@ final class KeyboardController {
 
     /// Called on connection, LED, permission or remap status changes.
     var onChange: (() -> Void)?
+    /// Called when any keyboard is attached or removed, selected or not (for the keyboard lists).
+    var onAttachedChange: (() -> Void)?
+    /// Every attached keyboard, refreshed from IOKit notifications (no polling).
+    private(set) var attached: [Connected] = []
 
     /// Whether Caps Lock should be remapped. Set only while the F18 hot key is registered,
     /// so the key is never remapped to something nothing listens for.
@@ -152,6 +156,7 @@ final class KeyboardController {
 
     private var notifyPort: IONotificationPortRef?
     private var serviceIterator: io_iterator_t = 0
+    private var attachedIterators: [io_iterator_t] = []
 
     init() {
         selection = KeyboardSelection.load()
@@ -162,6 +167,7 @@ final class KeyboardController {
         if !selection.isEmpty { refreshAccess(request: true) }
         configureManager()
         watchEventServices()
+        attached = Self.attachedKeyboards()   // after the notifications are armed, so none is missed
     }
 
     func stop() {
@@ -171,6 +177,8 @@ final class KeyboardController {
         darkenLEDs()
         closeManager()
         if serviceIterator != 0 { IOObjectRelease(serviceIterator); serviceIterator = 0 }
+        attachedIterators.forEach { IOObjectRelease($0) }
+        attachedIterators = []
         if let notifyPort { IONotificationPortDestroy(notifyPort); self.notifyPort = nil }
     }
 
@@ -391,6 +399,31 @@ final class KeyboardController {
                                                       Unmanaged.passUnretained(self).toOpaque(), &serviceIterator)
         if status == KERN_SUCCESS { Self.drain(serviceIterator) }   // arms the notification
         else { log.error("cannot watch HID event services: \(status)") }
+        watchAttachedKeyboards(port)
+    }
+
+    /// Keeps `attached` current for the keyboard lists, whatever is selected.
+    private func watchAttachedKeyboards(_ port: IONotificationPortRef) {
+        let callback: IOServiceMatchingCallback = { ctx, iterator in
+            KeyboardController.drain(iterator)
+            guard let ctx else { return }
+            Unmanaged<KeyboardController>.fromOpaque(ctx).takeUnretainedValue().attachedChanged()
+        }
+        for type in [kIOFirstMatchNotification, kIOTerminatedNotification] {
+            let matching = IOServiceMatching(kIOHIDDeviceKey) as NSMutableDictionary
+            matching[kIOHIDDeviceUsagePageKey] = kHIDPage_GenericDesktop
+            matching[kIOHIDDeviceUsageKey] = kHIDUsage_GD_Keyboard
+            var iterator: io_iterator_t = 0
+            let status = IOServiceAddMatchingNotification(port, type, matching, callback,
+                                                          Unmanaged.passUnretained(self).toOpaque(), &iterator)
+            if status == KERN_SUCCESS { Self.drain(iterator); attachedIterators.append(iterator) }   // arms it
+            else { log.error("cannot watch keyboard arrivals: \(status)") }
+        }
+    }
+
+    private func attachedChanged() {
+        attached = Self.attachedKeyboards()
+        onAttachedChange?()
     }
 
     private static func drain(_ iterator: io_iterator_t) {

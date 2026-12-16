@@ -15,14 +15,16 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>1.1</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Hushlock never records or reads audio. It only switches your input devices' mute on and off, and can optionally set their input gain to zero.</string>
+	<string>Hushlock never records or reads audio. It only switches your input devices' mute on and off, and can optionally turn their volume to zero.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License. Copyright © 2026 Hushlock contributors.</string>
 </dict>
 </plist>

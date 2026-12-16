@@ -24,7 +24,7 @@ SLICES=()
 for arch in $ARCHS; do
   swiftc -O -swift-version 5 ${=SWIFTC_FLAGS:-} \
     -target $arch-apple-macos14.0 \
-    -framework AppKit -framework CoreAudio -framework IOKit -framework Carbon -framework ServiceManagement \
+    -framework AppKit -framework CoreAudio -framework IOKit -framework Carbon -framework ServiceManagement -framework SwiftUI \
     Sources/*.swift -o "build/Hushlock-$arch"
   SLICES+=("build/Hushlock-$arch")
 done

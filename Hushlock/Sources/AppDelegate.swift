@@ -1,6 +1,5 @@
 import AppKit
 import Carbon.HIToolbox
-import ServiceManagement
 import os
 
 private let log = Logger(subsystem: "io.github.favict.Hushlock", category: "app")
@@ -8,12 +7,21 @@ private let log = Logger(subsystem: "io.github.favict.Hushlock", category: "app"
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let audio = AudioMuteController()
     private let keyboard = KeyboardController()
+    private lazy var hub = Hub(audio: audio, keyboard: keyboard)
+    private lazy var settings = SettingsWindowController(hub: hub)
+    private lazy var welcome = WelcomeWindowController(hub: hub)
     private var hotKey: HotKey!
     private var statusItem: NSStatusItem!
     private var observers: [NSObjectProtocol] = []
     private var termSource: DispatchSourceSignal?
     private var keyboardPresent = false
     private var connectedCount = 0
+    /// True while "Test light" blinks the LED (only ever while verified muted).
+    private var flashing = false
+    private var flashGeneration = 0
+    private var menuIsOpen = false
+    private var menuRebuildPending = false
+    private var updatingMenu = false
 
     /// A press that unmuted and may become a push-to-talk hold. Presses that mute are not
     /// tracked: they always stay muted, however long the key is held.
@@ -25,26 +33,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     private var press: Press?
 
-    private enum Keys {
-        static let pushToTalk = "pushToTalkEnabled"
-        static let holdThreshold = "holdThresholdSeconds"
-    }
-    /// A hold makes the change temporary: hold to talk while muted (or to mute while live).
-    private var pushToTalkEnabled: Bool {
-        get { UserDefaults.standard.object(forKey: Keys.pushToTalk) as? Bool ?? true }
-        set { UserDefaults.standard.set(newValue, forKey: Keys.pushToTalk) }
-    }
-    /// Presses at least this long count as a hold. Taps are usually well under 0.2 s.
-    private var holdThreshold: TimeInterval {
-        let v = UserDefaults.standard.double(forKey: Keys.holdThreshold)
-        return v > 0 ? v : 0.4
-    }
-
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
+        // Not shown (no Dock icon), but gives the Settings and Welcome windows ⌘W, ⌘, and ⌘Q.
+        NSApp.mainMenu = mainMenu()
 
         hotKey = HotKey(keyCode: UInt32(kVK_F18),
                         onPress: { [weak self] time in self?.keyDown(at: time) },
@@ -53,6 +48,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Never signal a failure on the LED itself: red must only ever mean "verified muted".
         audio.onActionFailed = { NSSound.beep() }
         keyboard.onChange = { [weak self] in self?.keyboardChanged() }
+        keyboard.onAttachedChange = { [weak self] in self?.syncIndicators() }
+        hub.beforeKeyboardChange = { [weak self] in
+            self?.endFlash()
+            self?.hotKey.cancelPress()
+        }
+        hub.beforeMuteSettingChange = { [weak self] in self?.hotKey.cancelPress() }
+        hub.holdInProgress = { [weak self] in self?.press != nil }
+        hub.flashLight = { [weak self] in self?.flashLight() }
+        hub.keyReadiness = { [weak self] in self?.keyReadiness() }
 
         audio.start()
         keyboard.start()
@@ -78,6 +82,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         termSource = source
 
         syncIndicators()
+
+        // First launch: nothing happens until a keyboard is chosen, so say how to start.
+        if !keyboard.selection.isEmpty {
+            UserDefaults.standard.set(true, forKey: Prefs.welcomeShownKey)
+        } else if !UserDefaults.standard.bool(forKey: Prefs.welcomeShownKey) {
+            welcome.show()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -90,13 +101,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Every press toggles at once, so push-to-talk starts without delay. While live, any
     /// press mutes and stays muted. While muted, a tap unmutes and a hold is push-to-talk.
     private func keyDown(at time: TimeInterval) {
+        hub.keyPressed = true
         guard audio.nextPressUnmutes else {
             press = nil
             audio.muteAll()
             return
         }
         let opened = audio.unmuteAll()
-        press = Press(start: time, holdEnabled: pushToTalkEnabled, threshold: holdThreshold, opened: opened)
+        press = Press(start: time, holdEnabled: Prefs.pushToTalk, threshold: Prefs.holdThreshold, opened: opened)
     }
 
     /// Ends a push-to-talk hold by muting again, including a mic that stopped being a target
@@ -142,7 +154,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// The LED and menu bar icon only ever show "muted" for a verified mute.
     private func syncIndicators() {
-        keyboard.ledOn = audio.state.isMuted
+        if flashing && !audio.state.isMuted { endFlash(sync: false) }
+        if !flashing { keyboard.ledOn = audio.state.isMuted }
+        hub.changed()
+        scheduleMenuRebuild()
         guard let button = statusItem?.button else { return }
         let symbol: String
         switch audio.state {
@@ -151,141 +166,272 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .mixed: symbol = "exclamationmark.triangle.fill"
         case .noInput: symbol = "mic.badge.xmark"
         }
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: headline())
+        let headline = Copy.headline(audio.state)
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Hushlock: \(headline)")
         image?.isTemplate = true
         button.image = image
-        button.toolTip = headline()
+        button.toolTip = "Hushlock: \(headline)"
     }
 
-    private func headline() -> String {
-        switch audio.state {
-        case .muted(let usesGain):
-            return usesGain ? "Microphone muted (verified; some inputs by gain-to-zero fallback)" : "Microphone muted (verified)"
-        case .live: return "Microphone live"
-        case .mixed: return "Microphone partly muted or unreadable"
-        case .noInput: return "No input device"
+    /// "Test light": only while verified muted, blinks the LED off and back on twice. Every
+    /// "on" step checks the mute again, and any change that is not a verified mute ends the test.
+    private func flashLight() {
+        guard !flashing, hub.canFlashLight else { return }
+        flashing = true
+        flashGeneration += 1
+        let generation = flashGeneration
+        for (i, on) in [false, true, false, true].enumerated() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35 * Double(i)) { [weak self] in
+                guard let self, self.flashing, self.flashGeneration == generation else { return }
+                self.keyboard.ledOn = on && self.audio.state.isMuted
+            }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            guard let self, self.flashGeneration == generation else { return }
+            self.endFlash()
+        }
+    }
+
+    /// Cancels a light test and shows the real state on the LED again.
+    private func endFlash(sync: Bool = true) {
+        guard flashing else { return }
+        flashing = false
+        flashGeneration += 1
+        if sync { syncIndicators() }
+    }
+
+    /// nil when pressing Caps Lock toggles the mute, otherwise why it does not yet.
+    private func keyReadiness() -> String? {
+        if keyboard.selection.isEmpty { return "Choose a keyboard first." }
+        if !keyboardPresent { return "Connect your keyboard to test it." }
+        if !hotKey.isRegistered { return "Another app is using Hushlock\u{2019}s key, so Caps Lock can\u{2019}t mute yet." }
+        if keyboard.remapStatus.applied == 0 { return "Getting Caps Lock ready\u{2026}" }
+        return nil
     }
 
     // MARK: menu
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        keyboard.retryLEDAccessIfNeeded()
-
-        menu.addItem(disabled(headline()))
-        if let problem = audio.problem { menu.addItem(disabled("⚠︎ " + problem)) }
-        let unmonitored = audio.unmonitoredDevices
-        if !unmonitored.isEmpty {
-            menu.addItem(disabled("⚠︎ Changes made elsewhere may be missed for: " + unmonitored.joined(separator: ", ")))
-        }
-        menu.addItem(item(audio.nextPressUnmutes ? "Unmute" : "Mute", #selector(toggleMute)))
-
-        menu.addItem(.separator())
-        menu.addItem(disabled("Input devices"))
-        for d in audio.deviceStatuses {
-            var text = "\(d.name) — \(d.method.label)"
-            if d.method != .unsupported {
-                switch d.reading {
-                case .muted: text += ", muted"
-                case .live: text += ", live"
-                case .partial: text += ", partly muted"
-                case .unknown: text += ", unreadable"
-                }
-            }
-            if d.isDefault { text += "  (default)" }
-            if !d.isTarget { text += "  (not included)" }
-            let row = disabled("  " + text)
-            if d.method == .unsupported && d.isTarget {
-                row.toolTip = "This device exposes neither mute nor input gain, so apps that use it are not muted."
-            }
-            menu.addItem(row)
-        }
-
-        menu.addItem(.separator())
-        for line in keyboardStatus() { menu.addItem(disabled(line)) }
-        let chooser = NSMenuItem(title: "Keyboards", action: nil, keyEquivalent: "")
-        chooser.submenu = keyboardMenu()
-        menu.addItem(chooser)
-        if !keyboard.selection.isEmpty && keyboard.access != .granted {
-            menu.addItem(item("Allow Input Monitoring (for the LED)…", #selector(openInputMonitoring)))
-        }
-
-        menu.addItem(.separator())
-        let all = item("Mute all input devices", #selector(toggleScope))
-        all.state = audio.scope == .allInputs ? .on : .off
-        all.toolTip = "Prevents apps from bypassing the mute by picking another microphone."
-        menu.addItem(all)
-        let ptt = item("Hold Caps Lock for push-to-talk", #selector(togglePushToTalk))
-        ptt.state = pushToTalkEnabled ? .on : .off
-        ptt.toolTip = "While muted, hold the key to talk and release to mute again. A tap still toggles."
-        menu.addItem(ptt)
-        let gain = item("Use gain-to-zero fallback where mute is unavailable", #selector(toggleGainFallback))
-        gain.state = audio.gainFallbackEnabled ? .on : .off
-        gain.toolTip = "Not a real mute: sets input gain to 0 and restores the saved gain afterwards."
-        menu.addItem(gain)
-        let login = item("Open at Login", #selector(toggleLoginItem))
-        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(login)
-
-        menu.addItem(.separator())
-        menu.addItem(item("Quit Hushlock (microphone stays as it is)", #selector(quit)))
+    /// Something that needs the user's attention, shown under the headline.
+    private struct Notice {
+        let title: String
+        var detail: String?
+        var action: Selector?
+        var warning = true
+        var tooltip: String?
     }
 
-    /// Lists attached keyboards, plus selected ones that are not attached so they can be removed.
-    private func keyboardMenu() -> NSMenu {
-        let menu = NSMenu()
-        let selection = keyboard.selection
-        let all = item("All keyboards", #selector(toggleAllKeyboards))
-        all.state = selection.all ? .on : .off
-        all.toolTip = "Caps Lock on every keyboard, including the built-in one, becomes the mute key."
-        menu.addItem(all)
-        menu.addItem(.separator())
+    func menuWillOpen(_ menu: NSMenu) { menuIsOpen = true }
+    func menuDidClose(_ menu: NSMenu) { menuIsOpen = false }
 
-        var rows = KeyboardController.attachedKeyboards().map { ($0.id, $0.transports.joined(separator: " + ")) }
-        let attached = Set(rows.map(\.0))
-        rows += selection.ids.subtracting(attached).sorted { $0.displayName < $1.displayName }.map { ($0, "not connected") }
-        if rows.isEmpty { menu.addItem(disabled("No keyboards found")) }
-        for (id, detail) in rows {
-            let row = item("\(id.displayName) (\(detail))", #selector(toggleKeyboard(_:)))
-            row.representedObject = id
-            row.state = selection.all || selection.ids.contains(id) ? .on : .off
-            if selection.all { row.action = nil }   // shown as included; edit after turning off "All"
+    /// While the menu is open, state changes rebuild it on the next run loop turn (never
+    /// inside a menu delegate callback), so its labels never act on a stale state.
+    private func scheduleMenuRebuild() {
+        guard menuIsOpen, !menuRebuildPending, !updatingMenu else { return }
+        menuRebuildPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.menuRebuildPending = false
+            if self.menuIsOpen, let menu = self.statusItem?.menu { self.menuNeedsUpdate(menu) }
+        }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        updatingMenu = true
+        defer { updatingMenu = false }
+        keyboard.retryLEDAccessIfNeeded()   // before building, so the menu shows the result
+        menu.removeAllItems()
+
+        let head = disabled(Copy.headline(audio.state))
+        head.attributedTitle = NSAttributedString(string: head.title, attributes: [.font: NSFont.menuFont(ofSize: 0).bold])
+        if case .muted(usesGainFallback: true) = audio.state {
+            head.toolTip = "Some microphones are muted by turning their volume to zero."
+        }
+        menu.addItem(head)
+        let unmutes = audio.nextPressUnmutes
+        let toggle = item(unmutes ? "Unmute" : "Mute", unmutes ? #selector(unmuteNow) : #selector(muteNow))
+        if hotKey.isRegistered { setHint(toggle, "\u{21EA} Caps Lock") }
+        menu.addItem(toggle)
+
+        let notices = notices()
+        if !notices.isEmpty { menu.addItem(.separator()) }
+        for n in notices {
+            let row = n.action.map { item(n.title, $0) } ?? disabled(n.title)
+            if n.warning { row.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Warning") }
+            row.toolTip = n.tooltip
+            menu.addItem(row)
+            if let detail = n.detail {
+                let d = disabled(detail)
+                d.attributedTitle = NSAttributedString(string: detail, attributes: [.font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize)])
+                d.indentationLevel = 1
+                menu.addItem(d)
+            }
+        }
+
+        menu.addItem(.separator())
+        let mics = NSMenuItem(title: "Microphones", action: nil, keyEquivalent: "")
+        mics.submenu = microphoneMenu()
+        menu.addItem(mics)
+        let keys = NSMenuItem(title: "Keyboards", action: nil, keyEquivalent: "")
+        keys.submenu = keyboardMenu()
+        menu.addItem(keys)
+
+        menu.addItem(.separator())
+        menu.addItem(item("Settings\u{2026}", #selector(showSettings), key: ","))
+        menu.addItem(item("About Hushlock", #selector(showAbout)))
+        menu.addItem(item("Quit Hushlock", #selector(quit), key: "q"))
+    }
+
+    private func notices() -> [Notice] {
+        var list = audio.problems.map { Notice(title: $0) }
+        // An unmutable default already reported by the last action is not listed twice.
+        let uncontrolled = hub.uncontrolledMicrophones
+            .filter { !($0.isDefault && audio.problems.contains(AudioMuteController.cantMuteDefault($0.name))) }
+        if !uncontrolled.isEmpty {
+            list.append(Notice(title: uncontrolled.count == 1 ? "\u{201C}\(uncontrolled[0].name)\u{201D} can\u{2019}t be muted"
+                                                              : "\(uncontrolled.count) microphones can\u{2019}t be muted",
+                               detail: "Apps that use \(uncontrolled.count == 1 ? "it" : "them") can still hear you",
+                               action: #selector(showMicrophoneSettings)))
+        }
+        for i in list.indices where hub.uncontrolledMicrophones.contains(where: {
+            $0.isDefault && list[i].title == AudioMuteController.cantMuteDefault($0.name)
+        }) {
+            list[i].action = #selector(showMicrophoneSettings)
+        }
+        let unmonitored = audio.unmonitoredDevices
+        if !unmonitored.isEmpty {
+            list.append(Notice(title: "Changes made in other apps may go unnoticed",
+                               detail: "For " + Self.join(unmonitored)))
+        }
+        if keyboard.selection.isEmpty {
+            list.append(Notice(title: "Set Up Hushlock\u{2026}", detail: "Choose the keyboard whose Caps Lock mutes",
+                               action: #selector(showWelcome), warning: false))
+            return list
+        }
+        guard keyboardPresent else {
+            let names = keyboard.selection.ids.map(\.displayName).sorted()
+            let title = keyboard.selection.all || names.isEmpty ? "No keyboard connected"
+                : Self.join(names) + (names.count == 1 ? " isn\u{2019}t connected" : " aren\u{2019}t connected")
+            list.append(Notice(title: title, detail: "Caps Lock mutes once it\u{2019}s connected", warning: false))
+            return list
+        }
+        if keyboard.access != .granted {
+            list.append(Notice(title: "Allow Input Monitoring\u{2026}", detail: "Needed to light Caps Lock while you\u{2019}re muted",
+                               action: #selector(openInputMonitoring)))
+        }
+        for k in keyboard.connected {
+            switch keyboard.ledStatus(for: k.id) {
+            case .fault: list.append(Notice(title: "Caps Lock light on \(k.id.displayName) isn\u{2019}t responding", detail: "Retrying"))
+            case .unavailable: list.append(Notice(title: "Couldn\u{2019}t open \(k.id.displayName) to control its light"))
+            default: break
+            }
+        }
+        if !hotKey.isRegistered {
+            list.append(Notice(title: "Another app is using Hushlock\u{2019}s key",
+                               detail: "Caps Lock works as usual until that app lets go of it",
+                               tooltip: "The F18 hot key is registered by another app (error \(hotKey.failure))."))
+        } else {
+            let s = keyboard.remapStatus
+            if s.total == 0 {
+                list.append(Notice(title: "Getting Caps Lock ready\u{2026}", warning: false))
+            } else if s.applied < s.total {
+                list.append(Notice(title: "Caps Lock isn\u{2019}t set up on every keyboard connection",
+                                   detail: "Set up on \(s.applied) of \(s.total). Reconnecting the keyboard may help."))
+            }
+            if hotKey.unavailableModifierCombos > 0 {
+                list.append(Notice(title: "Caps Lock with some modifier keys may not mute",
+                                   detail: "Another app uses those shortcuts"))
+            }
+        }
+        return list
+    }
+
+    private func microphoneMenu() -> NSMenu {
+        let menu = NSMenu()
+        let rows = audio.deviceStatuses
+        if rows.isEmpty { menu.addItem(disabled("No microphones found")) }
+        for d in rows {
+            let row = disabled(d.name)
+            setHint(row, Copy.microphone(d))
+            if d.isTarget && d.method == .unsupported {
+                row.toolTip = d.hasVolume
+                    ? "This microphone has no mute control. Turn on the volume fallback in Settings to silence it."
+                    : "This microphone has no mute or volume control, so apps that use it can still hear you."
+            }
             menu.addItem(row)
         }
+        if let def = rows.first(where: \.isDefault) {
+            menu.addItem(.separator())
+            menu.addItem(disabled("Default: \(def.name)"))
+        }
+        menu.addItem(.separator())
+        menu.addItem(item("Microphone Settings\u{2026}", #selector(showMicrophoneSettings)))
         return menu
     }
 
-    private func keyboardStatus() -> [String] {
-        if keyboard.selection.isEmpty { return ["Choose a keyboard under Keyboards to use its Caps Lock"] }
-        guard keyboardPresent else {
-            let names = keyboard.selection.all ? "No keyboard" : keyboard.selection.ids.map(\.displayName).sorted().joined(separator: ", ")
-            return ["\(names): not connected"]
+    /// Attached keyboards, plus selected ones that are not attached so they can be removed.
+    private func keyboardMenu() -> NSMenu {
+        let menu = NSMenu()
+        let rows = hub.keyboards
+        if rows.isEmpty { menu.addItem(disabled("No keyboards found")) }
+        let all = keyboard.selection.all
+        for r in rows {
+            let row = item(r.id.displayName, #selector(toggleKeyboard(_:)))
+            row.representedObject = r.id
+            row.state = r.selected ? .on : .off
+            if all { row.action = nil }   // shown as included; edit after turning off "All keyboards"
+            setHint(row, r.detail)
+            menu.addItem(row)
         }
-        var lines: [String] = []
-        for k in keyboard.connected {
-            let light: String
-            switch keyboard.ledStatus(for: k.id) {
-            case .ok: light = "LED ok"
-            case .fault: light = "⚠︎ LED write failed, retrying"
-            case .needsPermission: light = "LED needs Input Monitoring"
-            case .noLight: light = "no Caps Lock LED found"
-            case .unavailable: light = "LED unavailable (keyboard could not be opened)"
-            }
-            lines.append("\(k.id.displayName) via \(k.transports.joined(separator: " + ")): \(light)")
+        menu.addItem(.separator())
+        let allRow = item("All Keyboards", #selector(toggleAllKeyboards))
+        allRow.state = all ? .on : .off
+        allRow.toolTip = "Caps Lock on every keyboard, including the built-in one, becomes the mute key."
+        menu.addItem(allRow)
+        menu.addItem(.separator())
+        menu.addItem(item("Keyboard Settings\u{2026}", #selector(showKeyboardSettings)))
+        return menu
+    }
+
+    /// Adds right-aligned secondary text to a menu item, like a shortcut hint.
+    private func setHint(_ item: NSMenuItem, _ hint: String) {
+        guard !hint.isEmpty else { return }
+        let font = NSFont.menuFont(ofSize: 0)
+        let width = (item.title as NSString).size(withAttributes: [.font: font]).width
+        let style = NSMutableParagraphStyle()
+        style.tabStops = [NSTextTab(textAlignment: .right, location: max(260, width + 160))]
+        let text = NSMutableAttributedString(string: item.title + "\t", attributes: [.font: font, .paragraphStyle: style])
+        text.append(NSAttributedString(string: hint, attributes: [.font: font, .paragraphStyle: style,
+                                                                   .foregroundColor: NSColor.secondaryLabelColor]))
+        item.attributedTitle = text
+    }
+
+    private static func join(_ names: [String]) -> String {
+        switch names.count {
+        case 0: return ""
+        case 1: return names[0]
+        case 2: return "\(names[0]) and \(names[1])"
+        default: return names.dropLast().joined(separator: ", ") + ", and " + names.last!
         }
-        if !hotKey.isRegistered {
-            lines.append("⚠︎ F18 is held by another app (error \(hotKey.failure)); Caps Lock left unchanged")
-        } else {
-            let s = keyboard.remapStatus
-            if s.total == 0 { lines.append("Caps Lock → mute: waiting for the keyboard service") }
-            else if s.applied < s.total { lines.append("⚠︎ Caps Lock → mute on \(s.applied) of \(s.total) interfaces") }
-            else { lines.append("Caps Lock → mute") }
-            if hotKey.unavailableModifierCombos > 0 {
-                lines.append("⚠︎ \(hotKey.unavailableModifierCombos) modifier combinations with F18 are held by another app")
-            }
-        }
-        return lines
+    }
+
+    private func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        let appMenu = NSMenu()
+        appMenu.addItem(item("About Hushlock", #selector(showAbout)))
+        appMenu.addItem(.separator())
+        appMenu.addItem(item("Settings\u{2026}", #selector(showSettings), key: ","))
+        appMenu.addItem(.separator())
+        appMenu.addItem(item("Quit Hushlock", #selector(quit), key: "q"))
+        let appItem = NSMenuItem()
+        appItem.submenu = appMenu
+        main.addItem(appItem)
+        let windowMenu = NSMenu(title: "Window")
+        windowMenu.addItem(NSMenuItem(title: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+        windowMenu.addItem(NSMenuItem(title: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        let windowItem = NSMenuItem()
+        windowItem.submenu = windowMenu
+        main.addItem(windowItem)
+        return main
     }
 
     private func disabled(_ title: String) -> NSMenuItem {
@@ -294,48 +440,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return i
     }
 
-    private func item(_ title: String, _ action: Selector) -> NSMenuItem {
-        let i = NSMenuItem(title: title, action: action, keyEquivalent: "")
+    private func item(_ title: String, _ action: Selector, key: String = "") -> NSMenuItem {
+        let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
         i.target = self
         return i
     }
 
-    @objc private func toggleMute() {
-        press = nil   // an explicit command replaces a hold in progress
-        audio.toggle()
+    // MARK: actions
+
+    // An explicit command replaces a hold in progress. Each does what its label says.
+    @objc private func muteNow() {
+        press = nil
+        audio.muteAll()
     }
-    @objc private func toggleScope() { audio.scope = audio.scope == .allInputs ? .defaultInput : .allInputs }
-    @objc private func toggleGainFallback() { audio.gainFallbackEnabled.toggle() }
-    @objc private func togglePushToTalk() { pushToTalkEnabled.toggle() }
+
+    @objc private func unmuteNow() {
+        press = nil
+        audio.unmuteAll()
+    }
+
     /// A hold in progress ends (muted) before anything about the keyboards changes, so the mic
     /// is never live while the old keyboards are being released.
-    @objc private func toggleAllKeyboards() {
-        hotKey.cancelPress()
-        keyboard.selection.all.toggle()
-    }
+    @objc private func toggleAllKeyboards() { hub.allKeyboards.toggle() }
 
     @objc private func toggleKeyboard(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? KeyboardID else { return }
-        hotKey.cancelPress()
-        if keyboard.selection.ids.contains(id) { keyboard.selection.ids.remove(id) }
-        else { keyboard.selection.ids.insert(id) }
+        hub.setKeyboard(id, selected: !keyboard.selection.ids.contains(id))
     }
 
-    @objc private func toggleLoginItem() {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
-            else { try SMAppService.mainApp.register() }
-        } catch {
-            log.error("login item: \(error.localizedDescription, privacy: .public)")
-        }
-    }
+    @objc private func openInputMonitoring() { hub.allowInputMonitoring() }
+    @objc private func showWelcome() { welcome.show() }
+    @objc private func showSettings() { settings.show() }
+    @objc private func showKeyboardSettings() { settings.show(.keyboards) }
+    @objc private func showMicrophoneSettings() { settings.show(.microphones) }
 
-    @objc private func openInputMonitoring() {
-        keyboard.refreshAccess(request: true)
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
-            NSWorkspace.shared.open(url)
+    @objc private func showAbout() {
+        let repo = "https://github.com/favict/hushlock"
+        let body = NSMutableAttributedString()
+        let center = NSMutableParagraphStyle()
+        center.alignment = .center
+        let base: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                                                    .foregroundColor: NSColor.labelColor, .paragraphStyle: center]
+        body.append(NSAttributedString(string: "Caps Lock mutes your microphone.\nThe Caps Lock light shows when you\u{2019}re muted.\n\n", attributes: base))
+        let links = [("GitHub", repo), ("Report an issue", repo + "/issues"), ("Check for updates", repo + "/releases/latest")]
+        for (i, (title, url)) in links.enumerated() {
+            if i > 0 { body.append(NSAttributedString(string: "  \u{00B7}  ", attributes: base)) }
+            var attributes = base
+            attributes[.link] = URL(string: url)
+            body.append(NSAttributedString(string: title, attributes: attributes))
         }
+        NSApp.activate()
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: body])
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
+}
+
+private extension NSFont {
+    var bold: NSFont { NSFontManager.shared.convert(self, toHaveTrait: .boldFontMask) }
 }

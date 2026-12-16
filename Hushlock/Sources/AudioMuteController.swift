@@ -22,13 +22,6 @@ enum MuteMethod: Equatable {
     /// Neither property is usable: this device cannot be muted from CoreAudio.
     case unsupported
 
-    var label: String {
-        switch self {
-        case .hardware: return "hardware mute"
-        case .gain: return "gain-to-zero fallback"
-        case .unsupported: return "cannot be muted"
-        }
-    }
 }
 
 /// A fresh read of one device. Only `.muted` counts as muted.
@@ -76,6 +69,8 @@ struct DeviceStatus {
     let method: MuteMethod
     let reading: Reading
     let monitored: Bool
+    /// Has an input volume (gain) control, whether or not the fallback may use it.
+    let hasVolume: Bool
 }
 
 /// Event-driven controller for input-device mute. Everything runs on the main queue;
@@ -120,24 +115,29 @@ final class AudioMuteController {
     var onActionFailed: (() -> Void)?
 
     private(set) var state: MicState = .noInput
-    /// Why the last action could not be verified, if it could not.
-    private(set) var problem: String?
+    /// Why the last action could not be verified, one sentence per issue, if it could not.
+    private(set) var problems: [String] = []
+    var problem: String? { problems.isEmpty ? nil : problems.joined(separator: "; ") }
+    static func cantMuteDefault(_ name: String) -> String {
+        "Your default microphone, \u{201C}\(name)\u{201D}, can\u{2019}t be muted"
+    }
     /// What the key will do next: true = the next press unmutes.
     private(set) var engaged = false
 
     /// What could make a change go unnoticed (listener registration or discovery failed).
     var unmonitoredDevices: [String] {
         var names = devices.filter { deviceListeners[$0.id] == nil }.map(\.name)
-        if !systemMonitoringOK { names.append("the device list") }
-        if discoveryIncomplete { names.append("an unreadable input device") }
-        if defaultUnreadable { names.append("the default input") }
+        if !systemMonitoringOK { names.append("the microphone list") }
+        if discoveryIncomplete { names.append("a microphone that couldn\u{2019}t be read") }
+        if defaultUnreadable { names.append("the default microphone") }
         return names
     }
 
     var deviceStatuses: [DeviceStatus] {
         devices.map { d in
             DeviceStatus(name: d.name, isDefault: d.id == defaultInputID, isTarget: isTarget(d),
-                         method: method(for: d), reading: reading(d), monitored: deviceListeners[d.id] != nil)
+                         method: method(for: d), reading: reading(d), monitored: deviceListeners[d.id] != nil,
+                         hasVolume: !d.volumeElements.isEmpty)
         }
     }
 
@@ -269,7 +269,7 @@ final class AudioMuteController {
     func muteAll(alsoMute: Set<String> = []) {
         engaged = true
         engagedByCommand = true
-        problem = nil
+        problems = []
         if scope == .allInputs {
             // Every device is a target, including absent ones when they return: this mute
             // supersedes older debts to give something back. Gain restores survive when the
@@ -321,7 +321,7 @@ final class AudioMuteController {
     func unmuteAll() -> Set<String> {
         engaged = false
         engagedByCommand = false
-        problem = nil
+        problems = []
         keepOutsideScope = []
         owedRemutes = []
         owedReleases.formUnion(mutedByUs.keys)
@@ -575,25 +575,25 @@ final class AudioMuteController {
         }
         var issues: [String] = []
         if action.userMute, let def = devices.first(where: { $0.id == defaultInputID }), method(for: def) == .unsupported {
-            issues.append("default input \u{201C}\(def.name)\u{201D} cannot be muted")
+            issues.append(Self.cantMuteDefault(def.name))
         }
         for d in devices {
             if action.expectMuted.contains(d.uid), method(for: d) != .unsupported, reading(d) != .muted {
-                issues.append("could not verify mute on \u{201C}\(d.name)\u{201D}")
+                issues.append("Couldn\u{2019}t confirm that \u{201C}\(d.name)\u{201D} is muted")
             }
             if action.expectLive.contains(d.uid), reading(d) != .live {
-                issues.append("\u{201C}\(d.name)\u{201D} is not verified live")
+                issues.append("Couldn\u{2019}t confirm that \u{201C}\(d.name)\u{201D} is on")
             }
             if action.expectHardwareReleased.contains(d.uid),
                let owned = mutedByUs[d.uid], owned.contains(where: d.muteElements.contains) {
-                issues.append("\u{201C}\(d.name)\u{201D} is still muted")
+                issues.append("Couldn\u{2019}t confirm that \u{201C}\(d.name)\u{201D} was fully unmuted")
             }
             if action.expectGainRestored.contains(d.uid),
                let saved = gains[d.uid], saved.keys.contains(where: { UInt32($0).map(d.volumeElements.contains) == true }) {
-                issues.append("input gain of \u{201C}\(d.name)\u{201D} was not fully restored")
+                issues.append("Couldn\u{2019}t fully restore the volume of \u{201C}\(d.name)\u{201D}")
             }
         }
-        problem = issues.isEmpty ? nil : issues.joined(separator: "; ")
+        problems = issues
         if !issues.isEmpty {
             log.error("verification failed: \(self.problem ?? "", privacy: .public)")
             onActionFailed?()
@@ -678,7 +678,7 @@ final class AudioMuteController {
                 engaged = true
             }
             let consistent = (engaged && newState.isMuted) || (!engaged && newState == .live)
-            if !keepProblem, consistent, newState != state { problem = nil }
+            if !keepProblem, consistent, newState != state { problems = [] }
         }
 
         if newState != state {

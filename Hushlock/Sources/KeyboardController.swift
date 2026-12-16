@@ -103,7 +103,7 @@ final class KeyboardController {
         }
     }
 
-    /// Desired LED state: on only for a verified mute.
+    /// Desired LED state, set by the app delegate (on for a verified mute, or inverted: off).
     var ledOn = false {
         didSet { if ledOn != oldValue { requestLEDWrite() } }
     }
@@ -114,6 +114,8 @@ final class KeyboardController {
     var interfaceCount: Int { devices.count }
     private(set) var access: Access = .unknown
     private(set) var remapStatus: (applied: Int, total: Int) = (0, 0)
+    /// True while the last LED write failed on some keyboard (it is being retried).
+    var hasLEDFault: Bool { !ledFaults.isEmpty }
     /// Keyboards whose last LED write failed.
     private var ledFaults: Set<KeyboardID> = []
 
@@ -283,12 +285,21 @@ final class KeyboardController {
     }
 
     /// Drops every device handle and matches again with a fresh manager. The old manager stops
-    /// delivering callbacks at once, but its handles stay open until their LEDs are turned off
-    /// on the LED queue, so a keyboard that was deselected while lit does not stay lit.
+    /// delivering callbacks at once, but its handles stay open until the LEDs of deselected
+    /// keyboards are turned off on the LED queue, so a keyboard deselected while lit does not
+    /// stay lit. Keyboards that stay selected keep their light until the new manager rewrites it.
     private func rebuildManager() {
         openDeniedByPermission = false
         let retiring = managerOpen ? manager : nil
-        let lit = leds
+        // Keep a light only if the new manager will match that same interface: explicit
+        // selections match every interface of a model, "All keyboards" only keyboard ones.
+        let lit = leds.filter { t in
+            if selection.all {
+                return !IOHIDDeviceConformsTo(t.device, UInt32(kHIDPage_GenericDesktop), UInt32(kHIDUsage_GD_Keyboard))
+            }
+            let id = Self.id(of: t.device)
+            return !selection.contains(vendorID: id.vendorID, productID: id.productID, name: id.name)
+        }
         managerOpen = false
         if let retiring {
             IOHIDManagerRegisterDeviceMatchingCallback(retiring, nil, nil)
@@ -482,21 +493,26 @@ final class KeyboardController {
         let on = ledOn
         ledQueue.async { [weak self] in
             guard let self else { return }
-            self.ledLock.lock(); let stale = self.ledNewest != generation; self.ledLock.unlock()
-            guard !stale else { return }
-            let failed = Set(targets.filter { !Self.write($0.device, $0.element, on) }.map { Self.id(of: $0.device) })
+            var failed = Set<KeyboardID>()
+            for t in targets {
+                // Checked before every write: a newer state must not be overwritten by the rest
+                // of an older batch (a slow Bluetooth write can block for a while).
+                self.ledLock.lock(); let stale = self.ledNewest != generation; self.ledLock.unlock()
+                guard !stale else { return }
+                if !Self.write(t.device, t.element, on) { failed.insert(Self.id(of: t.device)) }
+            }
             DispatchQueue.main.async { self.ledWriteFinished(generation: generation, failed: failed, attempt: attempt) }
         }
     }
 
-    /// A failed write is retried (bounded) and reported, so a stale red LED never goes unnoticed.
+    /// A failed write is retried and reported, so a stale LED never goes unnoticed. Quick
+    /// retries first, then every 15 s for as long as the fault lasts (no timer otherwise).
     private func ledWriteFinished(generation: Int, failed: Set<KeyboardID>, attempt: Int) {
         guard generation == ledRequest else { return }   // superseded by a newer request
         setLEDFaults(failed)
         guard !failed.isEmpty else { return }
         let delays = [0.5, 2.0, 5.0]
-        guard attempt < delays.count else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (attempt < delays.count ? delays[attempt] : 15)) { [weak self] in
             guard let self, self.ledRequest == generation else { return }
             self.requestLEDWrite(attempt: attempt + 1)
         }

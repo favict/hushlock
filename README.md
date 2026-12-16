@@ -5,7 +5,8 @@ mute key, and uses the keyboard's **Caps Lock light** as a "muted" indicator.
 
 * Tap Caps Lock to mute or unmute every microphone that Hushlock can control.
 * While muted, hold Caps Lock to talk, and let go to mute again (push-to-talk).
-* The Caps Lock light is on only while the mute is verified.
+* The Caps Lock light is on only while the mute is verified. For keyboards with a
+  green light, you can invert it: on while you're not muted.
 * You choose which keyboards this applies to. Other keyboards keep normal Caps Lock.
 
 Swift and Apple frameworks only (CoreAudio, IOKit, Carbon hot keys, AppKit). No
@@ -93,9 +94,16 @@ keyboards and shows whether each one's light is available.
     keyboards attached now, and selected keyboards that are disconnected. A keyboard
     is identified by vendor ID, product ID and product name. **All keyboards**
     includes every keyboard, also the built-in one and keyboards you connect later.
+  * **Light is on when**: **You're muted** (default, for red lights) or **You're not
+    muted** (for green lights, such as a MacBook's). Either way, the light shows
+    "muted" only when the mute is verified (see [How it works](#how-it-works)):
+    inverted, it goes off only then, and stays on if a microphone is partly muted or
+    can't be read. If a light can't be written, the menu bar icon shows a warning and
+    Hushlock keeps retrying. A light that ignores writes can't be detected, so with the
+    inverted light, an off light is only as reliable as the keyboard.
   * **Input Monitoring** status, and **Test light**, which blinks the Caps Lock light
-    off and on again on the selected keyboards. It is available only while you're
-    muted, so the light never comes on while a microphone is on.
+    to its "not muted" state and back on the selected keyboards. It is available only
+    while you're muted, so the light never shows "muted" while a microphone is on.
 * **Microphones**
   * **Mute every microphone** (on by default). macOS mutes per device, so an app that
     uses another microphone would bypass a mute of only the default microphone. With
@@ -111,7 +119,9 @@ keyboards and shows whether each one's light is available.
 
 When you quit, Hushlock removes the remap and turns the light off, because it can no
 longer keep the light accurate. The microphones stay as they are. If the remap
-replaced a Caps Lock mapping that you had set, that mapping is put back.
+replaced a Caps Lock mapping that you had set, that mapping is put back. With the
+inverted light, an off light then no longer means "muted": it is the keyboard's normal
+Caps Lock light again.
 
 ## Keyboard compatibility
 

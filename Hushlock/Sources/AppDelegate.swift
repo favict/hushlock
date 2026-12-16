@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         onPress: { [weak self] time in self?.keyDown(at: time) },
                         onRelease: { [weak self] time, uncertain in self?.keyUp(at: time, uncertain: uncertain) })
         audio.onChange = { [weak self] in self?.syncIndicators() }
-        // Never signal a failure on the LED itself: red must only ever mean "verified muted".
+        // Never signal a failure on the LED itself: its "muted" signal only ever means verified muted.
         audio.onActionFailed = { NSSound.beep() }
         keyboard.onChange = { [weak self] in self?.keyboardChanged() }
         keyboard.onAttachedChange = { [weak self] in self?.syncIndicators() }
@@ -56,6 +56,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hub.beforeMuteSettingChange = { [weak self] in self?.hotKey.cancelPress() }
         hub.holdInProgress = { [weak self] in self?.press != nil }
         hub.flashLight = { [weak self] in self?.flashLight() }
+        hub.lightModeChanged = { [weak self] in
+            self?.endFlash(sync: false)
+            self?.syncIndicators()
+        }
         hub.keyReadiness = { [weak self] in self?.keyReadiness() }
 
         audio.start()
@@ -155,14 +159,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The LED and menu bar icon only ever show "muted" for a verified mute.
     private func syncIndicators() {
         if flashing && !audio.state.isMuted { endFlash(sync: false) }
-        if !flashing { keyboard.ledOn = audio.state.isMuted }
+        if !flashing { keyboard.ledOn = Self.light(showingMuted: audio.state.isMuted) }
         hub.changed()
         scheduleMenuRebuild()
         guard let button = statusItem?.button else { return }
         let symbol: String
         switch audio.state {
-        case .muted: symbol = "mic.slash.fill"
-        case .live: symbol = audio.problem == nil ? "mic.fill" : "exclamationmark.triangle.fill"
+        // A light that could not be written may show a stale state: say so in the menu bar.
+        case .muted: symbol = keyboard.hasLEDFault ? "exclamationmark.triangle.fill" : "mic.slash.fill"
+        case .live: symbol = audio.problem == nil && !keyboard.hasLEDFault ? "mic.fill" : "exclamationmark.triangle.fill"
         case .mixed: symbol = "exclamationmark.triangle.fill"
         case .noInput: symbol = "mic.badge.xmark"
         }
@@ -173,17 +178,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         button.toolTip = "Hushlock: \(headline)"
     }
 
-    /// "Test light": only while verified muted, blinks the LED off and back on twice. Every
-    /// "on" step checks the mute again, and any change that is not a verified mute ends the test.
+    /// The LED value for a state. Normally the light is on only for a verified mute; inverted
+    /// (for green lights) it is on unless every microphone is verified muted. Either way only a
+    /// verified mute ever shows as muted.
+    private static func light(showingMuted muted: Bool) -> Bool {
+        Prefs.lightOnWhenNotMuted ? !muted : muted
+    }
+
+    /// "Test light": only while verified muted, blinks the LED to its "not muted" value and back
+    /// twice. Every step back to "muted" checks the mute again, and any change that is not a
+    /// verified mute ends the test.
     private func flashLight() {
         guard !flashing, hub.canFlashLight else { return }
         flashing = true
         flashGeneration += 1
         let generation = flashGeneration
-        for (i, on) in [false, true, false, true].enumerated() {
+        for (i, showMuted) in [false, true, false, true].enumerated() {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35 * Double(i)) { [weak self] in
                 guard let self, self.flashing, self.flashGeneration == generation else { return }
-                self.keyboard.ledOn = on && self.audio.state.isMuted
+                self.keyboard.ledOn = Self.light(showingMuted: showMuted && self.audio.state.isMuted)
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
@@ -249,7 +262,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(head)
         let unmutes = audio.nextPressUnmutes
         let toggle = item(unmutes ? "Unmute" : "Mute", unmutes ? #selector(unmuteNow) : #selector(muteNow))
-        if hotKey.isRegistered { setHint(toggle, "\u{21EA} Caps Lock") }
+        if hotKey.isRegistered { setHints([(toggle, "\u{21EA} Caps Lock")]) }
         menu.addItem(toggle)
 
         let notices = notices()
@@ -320,7 +333,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         for k in keyboard.connected {
             switch keyboard.ledStatus(for: k.id) {
-            case .fault: list.append(Notice(title: "Caps Lock light on \(k.id.displayName) isn\u{2019}t responding", detail: "Retrying"))
+            case .fault: list.append(Notice(title: "Caps Lock light on \(k.id.displayName) isn\u{2019}t responding",
+                                            detail: "It may show the wrong state. Retrying."))
             case .unavailable: list.append(Notice(title: "Couldn\u{2019}t open \(k.id.displayName) to control its light"))
             default: break
             }
@@ -349,9 +363,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         let rows = audio.deviceStatuses
         if rows.isEmpty { menu.addItem(disabled("No microphones found")) }
+        var hints: [(NSMenuItem, String)] = []
+        defer { setHints(hints) }
         for d in rows {
             let row = disabled(d.name)
-            setHint(row, Copy.microphone(d))
+            hints.append((row, Copy.microphone(d)))
             if d.isTarget && d.method == .unsupported {
                 row.toolTip = d.hasVolume
                     ? "This microphone has no mute control. Turn on the volume fallback in Settings to silence it."
@@ -374,12 +390,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rows = hub.keyboards
         if rows.isEmpty { menu.addItem(disabled("No keyboards found")) }
         let all = keyboard.selection.all
+        var hints: [(NSMenuItem, String)] = []
+        defer { setHints(hints) }
         for r in rows {
             let row = item(r.id.displayName, #selector(toggleKeyboard(_:)))
             row.representedObject = r.id
             row.state = r.selected ? .on : .off
             if all { row.action = nil }   // shown as included; edit after turning off "All keyboards"
-            setHint(row, r.detail)
+            hints.append((row, r.detail))
             menu.addItem(row)
         }
         menu.addItem(.separator())
@@ -392,17 +410,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return menu
     }
 
-    /// Adds right-aligned secondary text to a menu item, like a shortcut hint.
-    private func setHint(_ item: NSMenuItem, _ hint: String) {
-        guard !hint.isEmpty else { return }
+    /// Adds right-aligned secondary text to menu items, like shortcut hints. All items of one
+    /// menu share one tab stop, so the hints line up in a column.
+    private func setHints(_ rows: [(NSMenuItem, String)]) {
+        let rows = rows.filter { !$0.1.isEmpty }
+        for (item, _) in rows {   // a tab or line break in a device name would break the column
+            item.title = item.title.components(separatedBy: .controlCharacters).joined(separator: " ")
+        }
+        guard !rows.isEmpty else { return }
         let font = NSFont.menuFont(ofSize: 0)
-        let width = (item.title as NSString).size(withAttributes: [.font: font]).width
+        func width(_ s: String) -> CGFloat { (s as NSString).size(withAttributes: [.font: font]).width }
+        let titles = rows.map { width($0.0.title) }.max() ?? 0
+        let hints = rows.map { width($0.1) }.max() ?? 0
         let style = NSMutableParagraphStyle()
-        style.tabStops = [NSTextTab(textAlignment: .right, location: max(260, width + 160))]
-        let text = NSMutableAttributedString(string: item.title + "\t", attributes: [.font: font, .paragraphStyle: style])
-        text.append(NSAttributedString(string: hint, attributes: [.font: font, .paragraphStyle: style,
-                                                                   .foregroundColor: NSColor.secondaryLabelColor]))
-        item.attributedTitle = text
+        style.baseWritingDirection = .leftToRight   // right-to-left device names keep the column
+        style.tabStops = [NSTextTab(textAlignment: .right, location: ceil(titles + 40 + hints))]
+        for (item, hint) in rows {
+            let text = NSMutableAttributedString(string: item.title + "\t", attributes: [.font: font, .paragraphStyle: style])
+            text.append(NSAttributedString(string: hint, attributes: [.font: font, .paragraphStyle: style,
+                                                                       .foregroundColor: NSColor.secondaryLabelColor]))
+            item.attributedTitle = text
+        }
     }
 
     private static func join(_ names: [String]) -> String {

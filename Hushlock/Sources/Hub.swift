@@ -7,6 +7,13 @@ enum Prefs {
     private static let pushToTalkKey = "pushToTalkEnabled"
     private static let holdThresholdKey = "holdThresholdSeconds"
     static let welcomeShownKey = "welcomeShown"
+    private static let lightOnWhenNotMutedKey = "lightOnWhenNotMuted"
+
+    /// Inverted light, for keyboards whose Caps Lock light is green: on unless verified muted.
+    static var lightOnWhenNotMuted: Bool {
+        get { UserDefaults.standard.bool(forKey: lightOnWhenNotMutedKey) }
+        set { UserDefaults.standard.set(newValue, forKey: lightOnWhenNotMutedKey) }
+    }
     static let holdRange: ClosedRange<Double> = 0.2...1.0
 
     /// A hold makes the change temporary: hold to talk while muted.
@@ -87,6 +94,7 @@ final class Hub: ObservableObject {
     /// muted under the settings it started with.
     var holdInProgress: () -> Bool = { false }
     var flashLight: () -> Void = {}
+    var lightModeChanged: () -> Void = {}
     /// nil when pressing Caps Lock will toggle the mute, otherwise why it won't yet.
     var keyReadiness: () -> String? = { nil }
 
@@ -210,6 +218,16 @@ final class Hub: ObservableObject {
     }
 
     // MARK: light
+
+    var lightOnWhenNotMuted: Bool {
+        get { Prefs.lightOnWhenNotMuted }
+        set {
+            guard newValue != Prefs.lightOnWhenNotMuted else { return }
+            Prefs.lightOnWhenNotMuted = newValue
+            lightModeChanged()
+            changed()
+        }
+    }
 
     var lightAllowed: Bool { keyboard.access == .granted }
 

@@ -123,6 +123,15 @@ private struct KeyboardSettings: View {
                 Hint("Other keyboards keep their normal Caps Lock.")
             }
             Section {
+                Picker(selection: Binding(get: { hub.lightOnWhenNotMuted }, set: { hub.lightOnWhenNotMuted = $0 })) {
+                    Text("You\u{2019}re muted").tag(false)
+                    Text("You\u{2019}re not muted").tag(true)
+                } label: {
+                    Text("Light is on when")
+                    Text(hub.lightOnWhenNotMuted
+                         ? "For green lights. The light goes off only when the mute is verified."
+                         : "For red lights. The light comes on only when the mute is verified.")
+                }
                 if hub.lightAllowed {
                     LabeledContent("Input Monitoring") { Text("Allowed").foregroundStyle(.secondary) }
                 } else {

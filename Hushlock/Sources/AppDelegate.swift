@@ -490,7 +490,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             body.append(NSAttributedString(string: title, attributes: attributes))
         }
         NSApp.activate()
-        NSApp.orderFrontStandardAboutPanel(options: [.credits: body])
+        // An empty build version hides the "(2)" macOS would show after the version.
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: body, .version: ""])
     }
 
     @objc private func quit() { NSApp.terminate(nil) }
